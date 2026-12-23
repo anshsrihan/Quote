@@ -59,35 +59,69 @@ def test_api_lifecycle_ws_reconnect_and_reset() -> None:
         assert reset2.json()["last_sequence"] <= after_step2["last_sequence"]
 
 
-def test_ui_attached_matches_headless_canonical_result() -> None:
+def test_seed_10005_lossless_ws_backlog_recovery_and_full_replay() -> None:
+    """Codex P0: WS catch-up delivers every contiguous sequence > after_sequence (>200 events)."""
     cfg = Round1Config(master_seed=10005)
     headless_engine = QuoteSimulationEngine(cfg, adapt_agents(default_round1_agents(), cfg))
     headless_result = headless_engine.run_to_completion()
+    expected_last_seq = headless_result.events[-1].sequence
+    assert expected_last_seq > 200
 
     with TestClient(app) as client:
         client.post("/api/control/reset", json={"seed": 10005})
-        # Drive entire session through REST while a WS client is connected.
-        with client.websocket_connect("/ws?after_sequence=0") as ws:
-            _ = ws.receive_json()
-            for _ in range(250):
-                st = client.post("/api/control/step", json={"steps": 10}).json()
-                if st["session_state"] == "FINALIZED":
-                    break
-            assert st["session_state"] == "FINALIZED"
+        # Drive entire session to FINALIZED via REST (no WS attached).
+        st = None
+        for _ in range(300):
+            st = client.post("/api/control/step", json={"steps": 10}).json()
+            if st["session_state"] == "FINALIZED":
+                break
+        assert st is not None
+        assert st["session_state"] == "FINALIZED"
 
-        # Compare leaderboard economics exactly against headless run.
+        # Compare COMPLETE normalized UI leaderboard vs headless leaderboard.
         ui_board = {row["agent_id"]: row for row in st["leaderboard"]}
         hl_board = {row["agent_id"]: row for row in headless_result.leaderboard}
         assert set(ui_board.keys()) == set(hl_board.keys())
         for aid, hl_row in hl_board.items():
             ui_row = ui_board[aid]
-            assert str(ui_row["cash"]) == str(hl_row["cash"])
-            assert int(ui_row["inventory"]) == int(hl_row["inventory"])
-            assert str(ui_row["net_pnl"]) == str(hl_row["net_pnl"])
-            assert int(ui_row["rfq_wins"]) == int(hl_row["rfq_wins"])
-            assert str(ui_row["max_drawdown"]) == str(hl_row["max_drawdown"])
+            for field, hl_val in hl_row.items():
+                assert field in ui_row, f"Missing field {field} in UI leaderboard"
+                assert str(ui_row[field]) == str(hl_val), (
+                    f"{aid}.{field}: {ui_row[field]} != {hl_val}"
+                )
 
-        # Trigger replay mode on completed session.
+        # Reconnect with after_sequence=1: MUST recover EVERY sequence 2..expected_last_seq.
+        with client.websocket_connect("/ws?after_sequence=1") as ws:
+            recovered: list[int] = []
+            snap = None
+            while True:
+                msg = ws.receive_json()
+                if msg["type"] == "event":
+                    recovered.append(int(msg["data"]["sequence"]))
+                elif msg["type"] == "snapshot":
+                    snap = msg["data"]
+                    break
+            assert snap is not None
+            assert recovered == list(range(2, expected_last_seq + 1))
+
+        # Activate replay and advance it to completion.
         replay_resp = client.post("/api/control/replay")
         assert replay_resp.status_code == 200
         assert replay_resp.json()["replay_mode"] is True
+
+        replay_st = replay_resp.json()
+        for _ in range(300):
+            if replay_st["session_state"] == "FINALIZED":
+                break
+            replay_st = client.post("/api/control/step", json={"steps": 10}).json()
+        assert replay_st["session_state"] == "FINALIZED"
+
+        # Replay final leaderboard economics must match headless exactly.
+        rp_board = {row["agent_id"]: row for row in replay_st["leaderboard"]}
+        for aid, hl_row in hl_board.items():
+            rp_row = rp_board[aid]
+            for field, hl_val in hl_row.items():
+                assert field in rp_row, f"Missing field {field} in replay leaderboard"
+                assert str(rp_row[field]) == str(hl_val), (
+                    f"replay {aid}.{field}: {rp_row[field]} != {hl_val}"
+                )

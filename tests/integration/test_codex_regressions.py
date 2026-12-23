@@ -202,3 +202,80 @@ def test_100_sessions_10000_qualifying_economic_transitions() -> None:
     assert counts[EventType.QUOTE_CANCELLED.value] > 0, f"No cancellations: {counts}"
     assert counts[EventType.ORDER_EXPIRED.value] > 0, f"No partial/expired IOCs: {counts}"
     assert counts[EventType.FILL.value] > 0, f"No fills: {counts}"
+
+
+class _SimultaneousIOCAgent:
+    """Submits a single marketable BUY IOC on the very first observation batch."""
+
+    def __init__(self, agent_id: str, qty: int) -> None:
+        self.agent_id = agent_id
+        self._qty = qty
+        self._sent = False
+
+    def on_observations(self, batch: AgentObservationBatch) -> list[AgentAction]:
+        if self._sent:
+            return []
+        self._sent = True
+        return [
+            SubmitIOC(
+                action_id=f"{self.agent_id}-ioc-1",
+                agent_id=self.agent_id,
+                instrument_id=batch.instrument_id,
+                submitted_ts=batch.sim_time_us,
+                side=Side.BUY,
+                qty=self._qty,
+                limit_price_ticks=batch.last_ask_ticks,
+            )
+        ]
+
+    def on_session_end(self, summary: dict) -> None:
+        return None
+
+
+def test_simultaneous_finite_depth_contention_and_order_invariance() -> None:
+    """Codex P0: 3 individually executable orders (qty=6 each <= depth=10, combined=18 > 10)."""
+    cfg = Round1Config(
+        session_duration_us=200_000,
+        update_interval_us=500_000,
+        rfq_arrival_prob=0.0,
+        exchange_depth_per_side=10,
+        position_limit=50,
+        action_latency_us=10,
+        feed_latency_us=5,
+        master_seed=12345,
+    )
+    fwd_agents = [
+        _SimultaneousIOCAgent("a1", 6),
+        _SimultaneousIOCAgent("a2", 6),
+        _SimultaneousIOCAgent("a3", 6),
+    ]
+    rev_agents = [
+        _SimultaneousIOCAgent("a3", 6),
+        _SimultaneousIOCAgent("a2", 6),
+        _SimultaneousIOCAgent("a1", 6),
+    ]
+    res_fwd = QuoteSimulationEngine(cfg, fwd_agents).run_to_completion()
+    res_rev = QuoteSimulationEngine(cfg, rev_agents).run_to_completion()
+
+    ex_fills = [
+        e
+        for e in res_fwd.events
+        if e.event_type is EventType.FILL and e.payload["venue"] == "EXCHANGE"
+    ]
+    ex_expired = [
+        e for e in res_fwd.events if e.event_type is EventType.ORDER_EXPIRED
+    ]
+    ex_rejected = [
+        e for e in res_fwd.events if e.event_type is EventType.ORDER_REJECTED
+    ]
+    total_filled = sum(abs(int(e.payload["signed_qty"])) for e in ex_fills)
+    total_expired = sum(int(e.payload["expired_qty"]) for e in ex_expired)
+
+    # 3 orders x 6 lots = 18 requested against depth 10:
+    # 1 full fill (6), 1 partial fill (4) + expired residual (2), 1 rejected at 0 depth (6).
+    assert total_filled == 10
+    assert total_expired == 2
+    assert len(ex_rejected) == 1
+    assert ex_rejected[0].payload["code"] == "NONMARKETABLE"
+    assert res_fwd.event_hash == res_rev.event_hash
+    assert res_fwd.leaderboard == res_rev.leaderboard

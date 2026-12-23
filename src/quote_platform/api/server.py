@@ -170,6 +170,7 @@ def _ledger_replay_snapshot(
             ask = int(p["ask_ticks"])
             bid_depth = int(p["bid_depth"])
             ask_depth = int(p["ask_depth"])
+            ledger.update_drawdown(mid)
             price_history.append(
                 {
                     "sequence": event.sequence,
@@ -346,7 +347,7 @@ class SimulationController:
     def events_after(self, after_sequence: int) -> list[dict[str, Any]]:
         with self._lock:
             events = [e for e in self._engine.events if e.sequence > after_sequence]
-        return [encode_js_safe(e.model_dump(mode="json")) for e in events[-200:]]
+        return [encode_js_safe(e.model_dump(mode="json")) for e in events]
 
     async def broadcast(self, msg_type: str, data: Any) -> None:
         payload = encode_js_safe({"type": msg_type, "data": data})
