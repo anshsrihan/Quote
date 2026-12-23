@@ -125,3 +125,52 @@ def test_seed_10005_lossless_ws_backlog_recovery_and_full_replay() -> None:
                 assert str(rp_row[field]) == str(hl_val), (
                     f"replay {aid}.{field}: {rp_row[field]} != {hl_val}"
                 )
+
+
+def test_ws_concurrent_advancement_maintains_coherent_recovery_boundary() -> None:
+    """Codex P0: advancing simulation during WS catch-up must never interleave or drop events."""
+    import asyncio
+
+    from quote_platform.api.server import controller, websocket_endpoint
+
+    class _SlowFakeWS:
+        def __init__(self, trigger_step: bool) -> None:
+            self.sent: list[dict] = []
+            self._triggered = not trigger_step
+
+        async def accept(self) -> None:
+            return None
+
+        async def send_json(self, payload: dict) -> None:
+            self.sent.append(payload)
+            if not self._triggered and payload["type"] == "event":
+                self._triggered = True
+                # Advance simulation while recovery is mid-stream.
+                await controller.step(steps=5)
+
+        async def receive_text(self) -> str:
+            raise asyncio.CancelledError
+
+    async def _run() -> None:
+        await controller.reset(seed=10005)
+        await controller.step(steps=3)
+        start_cursor = 1
+        ws = _SlowFakeWS(trigger_step=True)
+        await websocket_endpoint(ws, after_sequence=start_cursor)  # type: ignore[arg-type]
+
+        # Extract sequences from ALL recovered event frames and verify exact contiguity
+        # up to the final snapshot's declared last_sequence with zero premature snapshots.
+        recovered_seqs: list[int] = []
+        last_snap_seq = 0
+        for msg in ws.sent:
+            if msg["type"] == "event":
+                seq = int(msg["data"]["sequence"])
+                assert seq > last_snap_seq, f"Event {seq} arrived after snapshot {last_snap_seq}"
+                recovered_seqs.append(seq)
+            elif msg["type"] == "snapshot":
+                last_snap_seq = int(msg["data"]["last_sequence"])
+
+        assert last_snap_seq > start_cursor
+        assert recovered_seqs == list(range(start_cursor + 1, last_snap_seq + 1))
+
+    asyncio.run(_run())

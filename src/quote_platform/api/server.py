@@ -349,6 +349,37 @@ class SimulationController:
             events = [e for e in self._engine.events if e.sequence > after_sequence]
         return [encode_js_safe(e.model_dump(mode="json")) for e in events]
 
+    def recovery_bundle(
+        self,
+        after_sequence: int,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Capture coherent catch-up events and snapshot under a single lock acquisition."""
+        with self._lock:
+            events = [
+                encode_js_safe(e.model_dump(mode="json"))
+                for e in self._engine.events
+                if e.sequence > after_sequence
+            ]
+            if self._replay_mode and self._recorded_events:
+                snap = _ledger_replay_snapshot(
+                    self._recorded_events,
+                    self._engine.config,
+                    self._engine.agent_ids,
+                    self._replay_index,
+                    self._speed,
+                )
+            else:
+                raw = self._engine.get_ui_snapshot(
+                    replay_mode=self._replay_mode,
+                    speed=self._speed,
+                )
+                snap = _adapt_snapshot_for_frontend(
+                    raw,
+                    position_limit=self._engine.config.position_limit,
+                    paused=self._paused,
+                )
+        return events, snap
+
     async def broadcast(self, msg_type: str, data: Any) -> None:
         payload = encode_js_safe({"type": msg_type, "data": data})
         dead: list[WebSocket] = []
@@ -587,12 +618,29 @@ async def websocket_endpoint(
     after_sequence: int = Query(default=0, ge=0),
 ) -> None:
     await ws.accept()
-    controller.register(ws)
     try:
-        if after_sequence > 0:
-            for ev in controller.events_after(after_sequence):
+        cursor = after_sequence
+        events, snap = controller.recovery_bundle(cursor)
+        if cursor > 0:
+            for ev in events:
                 await ws.send_json({"type": "event", "data": ev})
-        await ws.send_json({"type": "snapshot", "data": controller.snapshot()})
+                cursor = int(ev["sequence"])
+        await ws.send_json({"type": "snapshot", "data": snap})
+        cursor = int(snap["last_sequence"])
+
+        # Drain any events committed during async recovery before subscribing
+        # so live broadcasts can never interrupt recovery or create sequence gaps.
+        while True:
+            tail, tail_snap = controller.recovery_bundle(cursor)
+            if not tail:
+                controller.register(ws)
+                break
+            for ev in tail:
+                await ws.send_json({"type": "event", "data": ev})
+                cursor = int(ev["sequence"])
+            await ws.send_json({"type": "snapshot", "data": tail_snap})
+            cursor = int(tail_snap["last_sequence"])
+
         while True:
             await ws.receive_text()
     except (WebSocketDisconnect, asyncio.CancelledError):
