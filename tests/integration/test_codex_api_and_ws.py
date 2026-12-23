@@ -171,6 +171,56 @@ def test_ws_concurrent_advancement_maintains_coherent_recovery_boundary() -> Non
                 last_snap_seq = int(msg["data"]["last_sequence"])
 
         assert last_snap_seq > start_cursor
+        assert last_snap_seq == int(controller.snapshot()["last_sequence"])
         assert recovered_seqs == list(range(start_cursor + 1, last_snap_seq + 1))
+
+    asyncio.run(_run())
+
+
+def test_ws_paused_replay_recovery_respects_visible_prefix_and_terminates() -> None:
+    """Codex P0: replay recovery must never leak future events or loop when paused."""
+    import asyncio
+
+    from quote_platform.api.server import controller, websocket_endpoint
+
+    class _BoundedWS:
+        def __init__(self) -> None:
+            self.sent: list[dict] = []
+
+        async def accept(self) -> None:
+            return None
+
+        async def send_json(self, payload: dict) -> None:
+            self.sent.append(payload)
+            assert len(self.sent) <= 50, "Non-terminating replay recovery loop detected"
+
+        async def receive_text(self) -> str:
+            raise asyncio.CancelledError
+
+    async def _run() -> None:
+        await controller.reset(seed=10005)
+        for _ in range(300):
+            st = await controller.step(steps=10)
+            if st["session_state"] == "FINALIZED":
+                break
+        await controller.replay()
+        await controller.pause()
+        # Advance replay to exactly sequence 3 (partial prefix of 232 events).
+        st_rp = await controller.step(steps=2)
+        visible_seq = int(st_rp["last_sequence"])
+        assert visible_seq < 20
+
+        # Cursor already equals visible_seq -> empty tail, single snapshot, terminates!
+        tail, snap = controller.recovery_bundle(visible_seq)
+        assert tail == []
+        assert int(snap["last_sequence"]) == visible_seq
+
+        # Cursor before visible_seq -> only 2..visible_seq, zero future events!
+        ws = _BoundedWS()
+        await websocket_endpoint(ws, after_sequence=1)  # type: ignore[arg-type]
+        seqs = [int(m["data"]["sequence"]) for m in ws.sent if m["type"] == "event"]
+        snaps = [int(m["data"]["last_sequence"]) for m in ws.sent if m["type"] == "snapshot"]
+        assert seqs == list(range(2, visible_seq + 1))
+        assert snaps == [visible_seq]
 
     asyncio.run(_run())

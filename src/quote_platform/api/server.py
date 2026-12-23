@@ -355,12 +355,8 @@ class SimulationController:
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Capture coherent catch-up events and snapshot under a single lock acquisition."""
         with self._lock:
-            events = [
-                encode_js_safe(e.model_dump(mode="json"))
-                for e in self._engine.events
-                if e.sequence > after_sequence
-            ]
             if self._replay_mode and self._recorded_events:
+                visible_events = self._recorded_events[: self._replay_index]
                 snap = _ledger_replay_snapshot(
                     self._recorded_events,
                     self._engine.config,
@@ -369,6 +365,7 @@ class SimulationController:
                     self._speed,
                 )
             else:
+                visible_events = self._engine.events
                 raw = self._engine.get_ui_snapshot(
                     replay_mode=self._replay_mode,
                     speed=self._speed,
@@ -378,6 +375,12 @@ class SimulationController:
                     position_limit=self._engine.config.position_limit,
                     paused=self._paused,
                 )
+            snap_seq = int(snap["last_sequence"])
+            events = [
+                encode_js_safe(e.model_dump(mode="json"))
+                for e in visible_events
+                if after_sequence < e.sequence <= snap_seq
+            ]
         return events, snap
 
     async def broadcast(self, msg_type: str, data: Any) -> None:
