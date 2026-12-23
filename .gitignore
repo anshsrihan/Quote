@@ -60,11 +60,3 @@ checkpoints/
 local/
 private/
 evaluation/hidden/
-
-# Private Agent Collaboration & Local Tooling
-.collaboration/
-.antigravity/
-.codex/
-.agents/
-.claude/
-.mcp.json
