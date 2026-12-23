@@ -1,0 +1,69 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+secrets/
+credentials/
+*.pem
+*.key
+*.p12
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# OS & Editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Node & Frontend
+node_modules/
+dist/
+build/
+.vite/
+
+# Logs & Databases
+*.log
+*.duckdb
+*.duckdb.wal
+*.sqlite
+*.sqlite3
+*.db
+
+# Data & Experimental Outputs
+*.parquet
+*.arrow
+data/raw/
+data/processed/
+data/private/
+artifacts/
+outputs/
+runs/
+checkpoints/
+local/
+private/
+evaluation/hidden/
+
+# Private Agent Collaboration & Local Tooling
+.collaboration/
+.antigravity/
+.codex/
+.agents/
+.claude/
+.mcp.json
